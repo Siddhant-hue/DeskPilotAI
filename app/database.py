@@ -1,76 +1,22 @@
 
-import sqlite3
-from pathlib import Path
+import streamlit as st
+from supabase_client import get_supabase_client
 
 
-# =============================================
-# 1. DATABASE PATH
-# =============================================
+def get_all_tickets():
+    """Fetch tickets visible to the currently logged-in employee."""
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+    supabase = get_supabase_client()
 
-DATABASE_PATH = BASE_DIR / "data" / "deskpilot.db"
-
-
-# =============================================
-# 2. DATABASE CONNECTION
-# =============================================
-
-def get_connection():
-
-    DATABASE_PATH.parent.mkdir(
-        parents=True,
-        exist_ok=True
+    response = (
+        supabase.table("tickets")
+        .select("*")
+        .order("created_at", desc=True)
+        .execute()
     )
 
-    connection = sqlite3.connect(DATABASE_PATH)
+    return response.data or []
 
-    return connection
-
-
-# =============================================
-# 3. CREATE DATABASE TABLE
-# =============================================
-
-def create_table():
-
-    connection = get_connection()
-
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS tickets (
-
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-            customer_name TEXT,
-
-            ticket_text TEXT NOT NULL,
-
-            ticket_type TEXT,
-
-            ticket_priority TEXT,
-
-            sentiment TEXT,
-
-            sentiment_score REAL,
-
-            suggested_reply TEXT,
-
-            status TEXT DEFAULT 'Open',
-
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-
-        )
-    """)
-
-    connection.commit()
-    connection.close()
-
-
-# =============================================
-# 4. SAVE CUSTOMER TICKET
-# =============================================
 
 def save_ticket(
     customer_name,
@@ -81,154 +27,164 @@ def save_ticket(
     sentiment_score,
     suggested_reply
 ):
+    """Save a new ticket in Supabase."""
 
-    connection = get_connection()
+    supabase = get_supabase_client()
 
-    cursor = connection.cursor()
+    user_id = st.session_state.get("user_id")
 
-    cursor.execute("""
-        INSERT INTO tickets (
-            customer_name,
-            ticket_text,
-            ticket_type,
-            ticket_priority,
-            sentiment,
-            sentiment_score,
-            suggested_reply
-        )
+    if not user_id:
+        raise Exception("Please log in before creating a ticket.")
 
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    """, (
-        customer_name,
-        ticket_text,
-        ticket_type,
-        ticket_priority,
-        sentiment,
-        sentiment_score,
-        suggested_reply
-    ))
+    ticket_data = {
+        "customer_name": customer_name,
+        "ticket_text": ticket_text,
+        "ticket_type": ticket_type,
+        "ticket_priority": ticket_priority,
+        "sentiment": sentiment,
+        "sentiment_score": sentiment_score,
+        "suggested_reply": suggested_reply,
+        "status": "Open",
+        "created_by": user_id,
+        "assigned_to": None
+    }
 
-    connection.commit()
-    connection.close()
+    response = (
+        supabase.table("tickets")
+        .insert(ticket_data)
+        .execute()
+    )
 
+    return response.data
 
-# =============================================
-# 5. GET ALL CUSTOMER TICKETS
-# =============================================
-
-def get_all_tickets():
-
-    connection = get_connection()
-
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        SELECT * FROM tickets
-        ORDER BY created_at DESC
-    """)
-
-    tickets = cursor.fetchall()
-
-    connection.close()
-
-    return tickets
-
-
-# =============================================
-# 6. UPDATE TICKET STATUS
-# =============================================
-
-def update_ticket_status(ticket_id, new_status):
-
-    allowed_statuses = [
-        "Open",
-        "In Progress",
-        "Resolved"
-    ]
-
-    if new_status not in allowed_statuses:
-        raise ValueError("Invalid ticket status.")
-
-    connection = get_connection()
-
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        UPDATE tickets
-        SET status = ?
-        WHERE id = ?
-    """, (new_status, ticket_id))
-
-    connection.commit()
-
-    updated_rows = cursor.rowcount
-
-    connection.close()
-
-    return updated_rows
-
-
-# =============================================
-# 7. SEARCH AND FILTER TICKETS
-# =============================================
 
 def search_tickets(search_text="", status="All"):
+    """Search tickets visible to the current employee."""
 
-    connection = get_connection()
+    tickets = get_all_tickets()
 
-    cursor = connection.cursor()
+    search_text = search_text.strip().lower()
 
-    query = """
-        SELECT * FROM tickets
-        WHERE (
-            customer_name LIKE ?
-            OR ticket_text LIKE ?
+    filtered_tickets = []
+
+    for ticket in tickets:
+
+        matches_search = (
+            not search_text
+            or search_text in (ticket.get("customer_name") or "").lower()
+            or search_text in (ticket.get("ticket_text") or "").lower()
         )
-    """
 
-    search_value = f"%{search_text}%"
+        matches_status = (
+            status == "All"
+            or ticket.get("status") == status
+        )
 
-    parameters = [
-        search_value,
-        search_value
-    ]
+        if matches_search and matches_status:
+            filtered_tickets.append(ticket)
 
-    if status != "All":
-
-        query += " AND status = ?"
-
-        parameters.append(status)
-
-    query += " ORDER BY created_at DESC"
-
-    cursor.execute(query, parameters)
-
-    tickets = cursor.fetchall()
-
-    connection.close()
-
-    return tickets
+    return filtered_tickets
 
 
-# =============================================
-# UPDATE SUGGESTED CUSTOMER REPLY
-# =============================================
+def update_ticket_status(ticket_id, new_status):
+    """Update ticket status through the secure Supabase function."""
+
+    supabase = get_supabase_client()
+
+    ticket_response = (
+        supabase.table("tickets")
+        .select("suggested_reply")
+        .eq("id", ticket_id)
+        .single()
+        .execute()
+    )
+
+    current_reply = ticket_response.data.get("suggested_reply") or ""
+
+    response = supabase.rpc(
+        "agent_update_ticket",
+        {
+            "p_ticket_id": ticket_id,
+            "p_status": new_status,
+            "p_suggested_reply": current_reply
+        }
+    ).execute()
+
+    return response
+
 
 def update_suggested_reply(ticket_id, new_reply):
+    """Update suggested reply through the secure Supabase function."""
 
-    connection = get_connection()
-    cursor = connection.cursor()
+    supabase = get_supabase_client()
 
-    cursor.execute("""
-        UPDATE tickets
-        SET suggested_reply = ?
-        WHERE id = ?
-    """, (new_reply, ticket_id))
+    ticket_response = (
+        supabase.table("tickets")
+        .select("status")
+        .eq("id", ticket_id)
+        .single()
+        .execute()
+    )
 
-    connection.commit()
+    current_status = ticket_response.data["status"]
 
-    updated_rows = cursor.rowcount
+    response = supabase.rpc(
+        "agent_update_ticket",
+        {
+            "p_ticket_id": ticket_id,
+            "p_status": current_status,
+            "p_suggested_reply": new_reply
+        }
+    ).execute()
 
-    connection.close()
+    return 1
 
-    return updated_rows
+def submit_public_ticket(customer_name, customer_email, ticket_text):
+    """
+    Submit a complaint from the public Customer Portal.
+    Customers do not need an employee account.
+    """
+    supabase = get_supabase_client()
+
+    response = supabase.rpc(
+        "submit_customer_ticket",
+        {
+            "p_customer_name": customer_name,
+            "p_customer_email": customer_email,
+            "p_ticket_text": ticket_text
+        }
+    ).execute()
+
+    return response.data
+
+def submit_analyzed_public_ticket(
+    customer_name,
+    customer_email,
+    ticket_text,
+    ticket_type,
+    ticket_priority,
+    sentiment,
+    sentiment_score,
+    suggested_reply
+):
+    """
+    Save a customer ticket along with its AI analysis results.
+    Customers do not need an employee account.
+    """
+    supabase = get_supabase_client()
+
+    response = supabase.rpc(
+        "submit_analyzed_customer_ticket",
+        {
+            "p_customer_name": customer_name,
+            "p_customer_email": customer_email,
+            "p_ticket_text": ticket_text,
+            "p_ticket_type": ticket_type,
+            "p_ticket_priority": ticket_priority,
+            "p_sentiment": sentiment,
+            "p_sentiment_score": float(sentiment_score),
+            "p_suggested_reply": suggested_reply
+        }
+    ).execute()
+
+    return response.data

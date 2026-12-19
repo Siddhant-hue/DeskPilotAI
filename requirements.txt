@@ -6,3 +6,4 @@ scikit-learn
 joblib
 vaderSentiment
 plotly
+supabase
